@@ -84,6 +84,96 @@ def select_posts_to_mirror(posts: list[dict[str, Any]], state: XMirrorState) -> 
     return fresh[:MAX_POSTS_PER_RUN]
 
 
+def _x_service_from_env(env_path: str) -> XInputService:
+    return XInputService(
+        user_id=_require("X_USER_ID"),
+        access_token=_require("X_ACCESS_TOKEN"),
+        refresh_token=_require("X_REFRESH_TOKEN"),
+        client_id=_require("X_CLIENT_ID"),
+        client_secret=_require("X_CLIENT_SECRET"),
+        token_persister=persist_tokens(env_path),
+    )
+
+
+def _start_from_now(posts: list[dict[str, Any]], state: XMirrorState) -> None:
+    """Record the newest post as the starting point. Nothing is posted."""
+    newest = max(posts, key=lambda post: int(post["id"]))["id"]
+    state.initialise(newest)
+    logger.info(
+        "first run: watermark set to %s, %d existing posts left alone",
+        newest,
+        len(posts),
+    )
+
+
+def _skip_reason(
+    post: dict[str, Any], text: str, recent_bluesky: list[str], latest_bluesky: str | None
+) -> str | None:
+    """Why ``post`` must not be mirrored, or None if it should be."""
+    if is_echo(post["content"], recent_bluesky):
+        return "already on BlueSky (hand-relayed to X)"
+    # Different words, same link, one post apart: the echo guard compares
+    # text and cannot see this. Two consecutive posts carrying one link
+    # read as spam, so the second is dropped rather than reworded.
+    if repeats_link(text, latest_bluesky):
+        return "its link is already in the newest BlueSky post"
+    return None
+
+
+def _mirror_posts(
+    to_mirror: list[dict[str, Any]],
+    output: BlueskyOutputService,
+    state: XMirrorState,
+    recent_bluesky: list[str],
+    screen_name: str,
+) -> tuple[int, int]:
+    """Post in the given order. Returns how many were posted and skipped."""
+    # The newest BlueSky post, which is what a new post would sit directly
+    # under. Updated as this run posts, so a run mirroring several posts about
+    # one link still produces only the first of them.
+    latest_bluesky = recent_bluesky[0] if recent_bluesky else None
+
+    posted = 0
+    skipped = 0
+    for post in to_mirror:
+        text = build_text(post, screen_name)
+        reason = _skip_reason(post, text, recent_bluesky, latest_bluesky)
+        if reason:
+            # Move past it, otherwise every later run reconsiders the same post.
+            state.advance_watermark(post["id"])
+            skipped += 1
+            logger.info("skipped %s: %s", post["id"], reason)
+            continue
+
+        result = output.post_content(
+            text,
+            metadata={
+                "x_id": post["id"],
+                "replied_to": (post.get("metadata") or {}).get("replied_to"),
+            },
+        )
+        if not result["success"]:
+            # Stop rather than skip. Advancing past a failure would strand the
+            # post permanently and break every reply that depends on it.
+            logger.error("stopping after failure on %s: %s", post["id"], result["error"])
+            break
+        state.advance_watermark(post["id"])
+        latest_bluesky = text
+        posted += 1
+        logger.info("mirrored %s -> %s", post["id"], result["id"])
+    return posted, skipped
+
+
+def _report_balance(x_service: XInputService) -> None:
+    try:
+        balance = x_service.get_credit_balance()
+        logger.info("X credit balance: $%.4f", balance)
+        if balance < LOW_BALANCE_USD:
+            logger.warning("X credit balance is low: $%.4f", balance)
+    except Exception as exc:  # noqa: BLE001 - balance is diagnostic, not fatal
+        logger.warning("could not read credit balance: %s", exc)
+
+
 def run() -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
@@ -93,16 +183,7 @@ def run() -> int:
     # and a wrong screen name produces source links that 404.
     env_path = _require("X_ENV_FILE")
     screen_name = _require("X_SCREEN_NAME")
-
-    x_service = XInputService(
-        user_id=_require("X_USER_ID"),
-        access_token=_require("X_ACCESS_TOKEN"),
-        refresh_token=_require("X_REFRESH_TOKEN"),
-        client_id=_require("X_CLIENT_ID"),
-        client_secret=_require("X_CLIENT_SECRET"),
-        token_persister=persist_tokens(env_path),
-    )
-
+    x_service = _x_service_from_env(env_path)
     state = XMirrorState(os.environ.get("X_MIRROR_STATE", "data/x_mirror_state.json"))
 
     try:
@@ -116,13 +197,7 @@ def run() -> int:
         return 0
 
     if not state.is_initialised:
-        newest = max(posts, key=lambda post: int(post["id"]))["id"]
-        state.initialise(newest)
-        logger.info(
-            "first run: watermark set to %s, %d existing posts left alone",
-            newest,
-            len(posts),
-        )
+        _start_from_now(posts, state)
         return 0
 
     to_mirror = select_posts_to_mirror(posts, state)
@@ -149,67 +224,14 @@ def run() -> int:
         logger.error("could not connect to BlueSky")
         return 1
 
-    # The newest BlueSky post, which is what a new post would sit directly
-    # under. Updated as this run posts, so a run mirroring several posts about
-    # one link still produces only the first of them.
-    latest_bluesky = recent_bluesky[0] if recent_bluesky else None
-
-    posted = 0
-    skipped = 0
-    for post in to_mirror:
-        if is_echo(post["content"], recent_bluesky):
-            # Move past it, otherwise every later run reconsiders the same post.
-            state.advance_watermark(post["id"])
-            skipped += 1
-            logger.info("skipped %s: already on BlueSky (hand-relayed to X)", post["id"])
-            continue
-
-        text = build_text(post, screen_name)
-
-        # Different words, same link, one post apart: the echo guard compares
-        # text and cannot see this. Two consecutive posts carrying one link
-        # read as spam, so the second is dropped rather than reworded.
-        if repeats_link(text, latest_bluesky):
-            state.advance_watermark(post["id"])
-            skipped += 1
-            logger.info(
-                "skipped %s: its link is already in the newest BlueSky post",
-                post["id"],
-            )
-            continue
-
-        result = output.post_content(
-            text,
-            metadata={
-                "x_id": post["id"],
-                "replied_to": (post.get("metadata") or {}).get("replied_to"),
-            },
-        )
-        if not result["success"]:
-            # Stop rather than skip. Advancing past a failure would strand the
-            # post permanently and break every reply that depends on it.
-            logger.error("stopping after failure on %s: %s", post["id"], result["error"])
-            break
-        state.advance_watermark(post["id"])
-        latest_bluesky = text
-        posted += 1
-        logger.info("mirrored %s -> %s", post["id"], result["id"])
-
+    posted, skipped = _mirror_posts(to_mirror, output, state, recent_bluesky, screen_name)
     logger.info(
         "mirrored %d, skipped %d as echoes or repeated links, of %d candidates",
         posted,
         skipped,
         len(to_mirror),
     )
-
-    try:
-        balance = x_service.get_credit_balance()
-        logger.info("X credit balance: $%.4f", balance)
-        if balance < LOW_BALANCE_USD:
-            logger.warning("X credit balance is low: $%.4f", balance)
-    except Exception as exc:  # noqa: BLE001 - balance is diagnostic, not fatal
-        logger.warning("could not read credit balance: %s", exc)
-
+    _report_balance(x_service)
     return 0
 
 
