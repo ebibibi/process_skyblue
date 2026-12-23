@@ -6,6 +6,7 @@ Posts BlueSky content to a Discord channel via webhook.
 import requests
 from typing import Dict, Any, Optional
 from process_bluesky.services.base_output_service import BaseOutputService
+from process_bluesky.utils.redaction import redact_webhook_urls
 
 
 class DiscordLogService(BaseOutputService):
@@ -46,7 +47,7 @@ class DiscordLogService(BaseOutputService):
                 "error": f"Discord webhook returned {response.status_code}: {response.text[:200]}",
             }
         except requests.RequestException as e:
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": redact_webhook_urls(e)}
 
     def disconnect(self) -> None:
         pass

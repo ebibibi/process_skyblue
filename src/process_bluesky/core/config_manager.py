@@ -7,12 +7,15 @@ and .env files with proper error handling and validation.
 import os
 from typing import Optional
 from dotenv import load_dotenv
-from pydantic import BaseModel, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 
 class Config(BaseModel):
     """Configuration model with validation."""
-    
+
+    # Every value here can be a credential; name the bad setting, never show it.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     bluesky_identifier: str
     bluesky_password: str
     discord_webhook_url: str
