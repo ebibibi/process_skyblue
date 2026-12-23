@@ -6,6 +6,8 @@ Sends notifications to Discord via webhook for error alerts and monitoring.
 import requests
 from typing import Optional
 
+from process_bluesky.utils.redaction import redact_webhook_urls
+
 
 class DiscordNotifier:
     """Discord webhook notifier for error alerts."""
@@ -60,7 +62,7 @@ class DiscordNotifier:
 
         except Exception as e:
             # Don't raise - just return False to avoid cascading failures
-            print(f"Failed to send Discord notification: {str(e)}")
+            print(f"Failed to send Discord notification: {redact_webhook_urls(e)}")
             return False
 
     def send_success_notification(
@@ -104,5 +106,5 @@ class DiscordNotifier:
             return response.status_code == 204
 
         except Exception as e:
-            print(f"Failed to send Discord notification: {str(e)}")
+            print(f"Failed to send Discord notification: {redact_webhook_urls(e)}")
             return False
