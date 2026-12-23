@@ -114,6 +114,8 @@ def _select_posts(
 
         if state.is_destination_terminal(post['id'], DESTINATION):
             logger.debug(f"Skipping fully completed post: {post['id']}")
+            # Fetched again only because an older post was waiting for its retry.
+            state.add_processed_post(post['id'], post['timestamp'])
             continue
 
         if state.is_discord_log_failed(post['id']):

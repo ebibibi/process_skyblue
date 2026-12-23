@@ -265,3 +265,42 @@ def test_the_last_check_time_is_saved_even_without_posts(world):
 
     saved = json.load(open(world.state_path, encoding="utf-8"))
     assert saved["last_check"] > before
+
+
+def test_a_failed_post_is_still_retried_after_a_newer_one_succeeds(world):
+    world.posts = [make_post("a", 1), make_post("b", 2)]
+    world.send_results["a"] = {"success": False, "error": "Discord webhook returned 500"}
+    world.run()
+    assert world.sent == ["a", "b"]
+
+    world.send_results.clear()
+    world.run()
+
+    assert world.sent == ["a", "b", "a"]
+    assert not world.state.is_discord_log_failed("a")
+    # Nothing is pending any more, so the next run starts after the newest post.
+    world.run()
+    assert world.state.last_processed_at == world.posts[1]["timestamp"]
+    assert world.sent == ["a", "b", "a"]
+
+
+def test_a_post_given_up_no_longer_holds_the_position_back(world):
+    world.posts = [make_post("a", 1), make_post("b", 2)]
+    world.send_results["a"] = {"success": False, "error": "Discord webhook returned 400"}
+
+    for _ in range(4):
+        world.run()
+
+    assert world.sent == ["a", "b", "a", "a"]
+    assert world.state.last_processed_at == world.posts[1]["timestamp"]
+
+
+def test_a_failed_post_that_never_comes_back_stops_holding_after_a_day(world):
+    """Deleted on BlueSky before its retry: it must not pin the position forever."""
+    old = (BASE_TIME - timedelta(days=2)).isoformat().replace("+00:00", "Z")
+    world.state.add_discord_log_failed_post("gone", old, "500")
+    world.posts = [make_post("b", 2)]
+
+    world.run()
+
+    assert world.state.last_processed_at == world.posts[0]["timestamp"]

@@ -10,6 +10,10 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 
+def _parse_timestamp(timestamp: str) -> datetime:
+    return datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+
+
 class CircuitBreakerTripped(Exception):
     """Raised when the posting circuit breaker is tripped."""
     pass
@@ -41,6 +45,7 @@ class StateManager:
         self.discord_log_permanently_failed_posts: list = []  # Same structure as permanently_failed_posts
         self.max_cache_size = 1000  # Keep last 1000 post IDs
         self.max_retry_count = 3  # Max retries before marking as permanently failed
+        self.max_retry_wait = timedelta(hours=24)  # How long a failed post holds back the timestamp
         self.post_log: list = []  # Timestamps of recent posts for circuit breaker
         self.content_hashes: list = []  # Recent content hashes for duplicate detection
         self.circuit_breaker_tripped: bool = False
@@ -235,14 +240,31 @@ class StateManager:
     def add_processed_post(self, post_id: str, timestamp: str) -> None:
         """
         Add a post ID to the processed cache and update timestamp.
-        
+
+        The timestamp stays put while an older post is still waiting for a retry:
+        only posts newer than it are fetched, so moving past a failed post would
+        drop it for good.
+
         Args:
             post_id: The ID of the processed post
             timestamp: The timestamp of the processed post
         """
         if post_id not in self.processed_posts_cache:
             self.processed_posts_cache.append(post_id)
-        self.update_last_processed_at(timestamp)
+        if self._has_older_post_to_retry(timestamp):
+            self._save_state()
+        else:
+            self.update_last_processed_at(timestamp)
+
+    def _has_older_post_to_retry(self, timestamp: str) -> bool:
+        """Whether a failed post at or before `timestamp` still needs to be fetched again."""
+        reached = _parse_timestamp(timestamp)
+        # A post deleted before its retry never comes back; stop waiting for it.
+        give_up_before = datetime.now(timezone.utc) - self.max_retry_wait
+        return any(
+            give_up_before < _parse_timestamp(failed["timestamp"]) <= reached
+            for failed in self.discord_log_failed_posts.values()
+        )
     
     def is_post_processed(self, post_id: str) -> bool:
         """
